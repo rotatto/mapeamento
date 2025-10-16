@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8" />
+  <title>Buscador CEP • GDB</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root {
+      --bg: #0b0b0f; --card:#14141b; --text:#e7e7ef; --muted:#9aa0aa; --accent:#bada55;
+      --border:#23232c;
+    }
+    body { background:var(--bg); color:var(--text); font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, Arial; padding: 24px; }
+    h1 { font-size: 20px; margin: 0 0 16px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius: 14px; padding:16px; margin: 0 0 16px; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; }
+    input[type="text"] { padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:#0f0f15; color:var(--text); width: 180px; }
+    button { padding:10px 14px; border-radius:10px; border:1px solid var(--border); background:#111118; color:var(--text); cursor:pointer; }
+    button.primary { background: var(--accent); color:#111; font-weight: 600; }
+    .muted { color: var(--muted); }
+    pre { background:#0e0e14; border:1px solid var(--border); padding:12px; border-radius:10px; overflow:auto; max-height: 360px;}
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border-bottom: 1px solid var(--border); padding: 8px 6px; text-align: left; font-size: 13px; }
+    th { color: #cfd3dc; }
+    .pill { display:inline-block; padding:3px 8px; border:1px solid var(--border); border-radius:999px; background:#101018; margin-right:6px; }
+    .grid { display:grid; grid-template-columns: 1fr; gap: 16px; }
+    @media (min-width: 900px) { .grid { grid-template-columns: 1.1fr 1fr; } }
+  </style>
+</head>
+<body>
+  <h1>🔎 Buscador de CEP no GDB</h1>
+
+  <div class="card">
+    <div class="row">
+      <input id="cep" type="text" placeholder="Digite o CEP (ex: 04826-240)" />
+      <button id="btnBuscar" class="primary">Buscar</button>
+      <button id="btnLimpar">Limpar</button>
+      <span class="muted" id="status"></span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2 style="margin-top:0">Resultados (tabela)</h2>
+      <div class="muted" id="resumo"></div>
+      <div id="tabela"></div>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">JSON bruto (FeatureCollection)</h2>
+      <div class="row" style="margin-bottom:8px">
+        <button id="btnDownload">Baixar JSON</button>
+        <span class="muted">Use para depurar ou integrar com outros sistemas</span>
+      </div>
+      <pre id="json"></pre>
+    </div>
+  </div>
+
+  <script>
+    const API_BASE = "http://127.0.0.1:8000"; // ajuste se rodar em host/porta diferentes
+
+    const $cep = document.getElementById('cep');
+    const $btnBuscar = document.getElementById('btnBuscar');
+    const $btnLimpar = document.getElementById('btnLimpar');
+    const $status = document.getElementById('status');
+    const $json = document.getElementById('json');
+    const $tabela = document.getElementById('tabela');
+    const $resumo = document.getElementById('resumo');
+    const $btnDownload = document.getElementById('btnDownload');
+
+    let lastData = null;
+
+    function onlyDigits(s){ return (s||"").replace(/\D/g, ""); }
+
+    function setStatus(msg){ $status.textContent = msg || ""; }
+    function setResumo(html){ $resumo.innerHTML = html || ""; }
+    function setJSON(obj){
+      $json.textContent = obj ? JSON.stringify(obj, null, 2) : "";
+    }
+    function clearResults(){
+      setResumo(""); setJSON(null); $tabela.innerHTML = ""; setStatus("");
+      lastData = null;
+    }
+
+    function buildTable(features){
+      if (!features || !features.length){ $tabela.innerHTML = "<div class='muted'>Nenhum registro.</div>"; return; }
+
+      // Coleta colunas mais relevantes dinamicamente
+      const propsList = features.map(f => f.properties || {});
+      const allKeys = new Set();
+      propsList.forEach(p => Object.keys(p).forEach(k => allKeys.add(k)));
+
+      // Ordena colunas: __layer primeiro, depois CEP, COD_ID, PN_CON, MUNICIPIO, BAIRRO, CIDADE, resto
+      const pref = ["__layer","CEP","COD_ID","PN_CON","MUNICIPIO","BAIRRO","CIDADE"];
+      const others = [...allKeys].filter(k => !pref.includes(k));
+      const columns = [...pref.filter(k=>allKeys.has(k)), ...others.slice(0, 10)]; // limita resto para não estourar
+
+      let html = "<table><thead><tr>";
+      columns.forEach(c => html += `<th>${c}</th>`);
+      html += "</tr></thead><tbody>";
+
+      features.forEach(f => {
+        const p = f.properties || {};
+        html += "<tr>";
+        columns.forEach(c => {
+          let v = p[c];
+          if (v === null || v === undefined) v = "";
+          html += `<td>${String(v)}</td>`;
+        });
+        html += "</tr>";
+      });
+
+      html += "</tbody></table>";
+      $tabela.innerHTML = html;
+    }
+
+    async function buscar(){
+      const cep = $cep.value.trim();
+      const norm = onlyDigits(cep);
+      if (norm.length !== 8){
+        setStatus("CEP inválido. Use 8 dígitos."); return;
+      }
+      clearResults();
+      setStatus("Consultando API...");
+
+      try {
+        const url = `${API_BASE}/search?cep=${encodeURIComponent(cep)}`;
+        const resp = await fetch(url);
+        if (!resp.ok){
+          const err = await resp.json().catch(()=>({detail: resp.statusText}));
+          throw new Error(err.detail || `Erro HTTP ${resp.status}`);
+        }
+        const data = await resp.json();
+        lastData = data;
+
+        setStatus("Pronto.");
+        const layers = (data.layers_checked || []).map(l => `<span class="pill">${l}</span>`).join(" ");
+        setResumo(`
+          <div style="margin-bottom:8px">Camadas verificadas: ${layers || "—"}</div>
+          <div>Total de matches: <b>${data.count || 0}</b></div>
+        `);
+
+        setJSON(data);
+        buildTable(data.features || []);
+      } catch (e){
+        console.error(e);
+        setStatus("Falha na consulta: " + e.message);
+      }
+    }
+
+    function baixarJSON(){
+      if (!lastData){ return; }
+      const blob = new Blob([JSON.stringify(lastData, null, 2)], {type: "application/json"});
+      const a = document.createElement("a");
+      const cepNorm = onlyDigits(lastData?.query?.normalized || "cep");
+      a.href = URL.createObjectURL(blob);
+      a.download = `resultado_${cepNorm || "cep"}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
+    $btnBuscar.addEventListener('click', buscar);
+    $btnLimpar.addEventListener('click', () => { $cep.value = ""; clearResults(); });
+    $btnDownload.addEventListener('click', baixarJSON);
+    $cep.addEventListener('keydown', (e) => { if (e.key === "Enter") buscar(); });
+  </script>
+</body>
+</html>
